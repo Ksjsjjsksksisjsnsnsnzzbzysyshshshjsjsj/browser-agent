@@ -1,9 +1,9 @@
 {
   "name": "browser-agent",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "main": "server.js",
   "dependencies": {
     "express": "4.21.2",
-    "playwright": "1.49.0"
+    "patchright": "1.49.0"
   }
 }
