@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: browser-agent
+    runtime: docker
+    plan: free
+    envVars:
+      - key: API_KEY
+        generateValue: true
+      - key: HEADFUL
+        value: "1"
+      - key: PROXY_SERVER
+        sync: false
