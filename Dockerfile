@@ -6,7 +6,7 @@ RUN npm install --omit=dev \
  && npx patchright install chromium \
  && npm cache clean --force
 
-COPY server.js ./
+COPY server.js cf.js ./
 ENV NODE_ENV=production
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 

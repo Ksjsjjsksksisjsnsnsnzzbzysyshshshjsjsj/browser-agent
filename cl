@@ -13,6 +13,9 @@ Usage:
   cl back
   cl text                     # page text
   cl shot [file.png] [--full] # screenshot -> file (default shot.png)
+  cl cf                       # am I on a challenge page?
+  cl solve                    # retry clearing the challenge
+  cl token                    # read a turnstile token, if present
 """
 import sys, os, json, urllib.request
 
@@ -39,6 +42,9 @@ c = a[0]
 out = None
 if c == "goto":      out = call("POST", "/goto", {"url": a[1]})
 elif c == "elements":out = call("GET", "/elements")
+elif c == "cf":      out = call("GET", "/cf")
+elif c == "solve":   out = call("POST", "/solve", {})
+elif c == "token":   out = call("GET", "/token")
 elif c == "click":
     if a[1] == "--text":  out = call("POST", "/click", {"text": a[2]})
     elif a[1] == "--xy":  out = call("POST", "/click", {"x": int(a[2]), "y": int(a[3])})

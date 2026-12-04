@@ -1,16 +1,15 @@
 'use strict';
 const express = require('express');
-const fs = require('fs');
 const { chromium } = require('patchright');
+const cf = require('./cf');
 
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
 const KEY = process.env.API_KEY;
 const PORT = process.env.PORT || 3000;
-const PROXY = process.env.PROXY_SERVER;   // http://user:pass@host:port
-const PROFILE = '/tmp/profile';
-const CACHE = '/tmp/cf-clearance.json';
+const PROXY = process.env.PROXY_SERVER;          // http://user:pass@host:port
+const PROFILE = '/tmp/profile';                  // persistent within a session
 
 app.use((req, res, next) => {
   if (req.path === '/health') return res.send('ok');
@@ -18,119 +17,6 @@ app.use((req, res, next) => {
     return res.status(401).json({ error: 'unauthorized' });
   next();
 });
-
-/* ---------------- cloudflare ---------------- */
-
-const TITLE_MARKERS = [/just a moment/i, /attention required/i,
-  /checking your browser/i, /verifying you are human/i, /one more step/i];
-
-const turnstileFrames = (page) =>
-  page.frames().filter(f => f.url().startsWith('https://challenges.cloudflare.com'));
-
-const hasTurnstile = async (page) => turnstileFrames(page).length > 0;
-
-async function isChallengePage(page) {
-  try {
-    if (page.url().includes('/cdn-cgi/')) return true;
-    if (TITLE_MARKERS.some(r => r.test(await page.title()))) return true;
-    if (await hasTurnstile(page)) {
-      const len = await page.evaluate(
-        () => (document.body ? document.body.innerText.length : 0));
-      if (len < 1500) return true;
-    }
-    return false;
-  } catch { return false; }
-}
-
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-// checkbox sits in a closed shadow root inside a cross-origin frame -> coordinates
-async function clickTurnstile(page) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    for (const frame of turnstileFrames(page)) {
-      try {
-        const el = await frame.frameElement();
-        const box = await el.boundingBox();
-        if (!box || box.width < 10) continue;
-        const x = box.x + box.width / 9 + (Math.random() * 4 - 2);
-        const y = box.y + box.height / 2 + (Math.random() * 4 - 2);
-        await page.mouse.move(x - 60, y - 35, { steps: 12 });
-        await sleep(120 + Math.random() * 180);
-        await page.mouse.move(x, y, { steps: 8 });
-        await sleep(60 + Math.random() * 90);
-        await page.mouse.click(x, y);
-        return true;
-      } catch { /* frame detached */ }
-    }
-    await sleep(900);
-  }
-  return false;
-}
-
-async function readToken(page) {
-  for (const frame of page.frames()) {
-    try {
-      const t = await frame.evaluate(() => {
-        const e = document.querySelector('[name="cf-turnstile-response"]');
-        return e ? e.value : '';
-      });
-      if (t) return t;
-    } catch { /* cross-origin */ }
-  }
-  return null;
-}
-
-async function waitToken(page, ms = 30000) {
-  const end = Date.now() + ms;
-  while (Date.now() < end) {
-    const t = await readToken(page);
-    if (t) return t;
-    await sleep(700);
-  }
-  return null;
-}
-
-async function passChallenge(page, timeout = 45000) {
-  if (!(await isChallengePage(page))) return { challenged: false, passed: true };
-  const end = Date.now() + timeout;
-  let clicked = false;
-  while (Date.now() < end) {
-    if (await hasTurnstile(page) && !clicked) clicked = await clickTurnstile(page);
-    if (!(await isChallengePage(page))) return { challenged: true, passed: true };
-    await page.mouse.move(300 + Math.random() * 500, 250 + Math.random() * 350,
-      { steps: 6 }).catch(() => {});
-    await sleep(1200);
-  }
-  return { challenged: true, passed: false };
-}
-
-function loadAll() {
-  try { return JSON.parse(fs.readFileSync(CACHE, 'utf8')); } catch { return {}; }
-}
-function saveAll(o) { try { fs.writeFileSync(CACHE, JSON.stringify(o)); } catch {} }
-
-function cacheClearance(page, cookies) {
-  const host = new URL(page.url()).hostname;
-  const hit = cookies.find(c => c.name === 'cf_clearance');
-  if (!hit) return false;
-  const all = loadAll();
-  all[host] = { value: hit.value, domain: hit.domain, at: Date.now() };
-  saveAll(all);
-  return true;
-}
-
-async function restoreClearance(context, host) {
-  const rec = loadAll()[host];
-  if (!rec) return false;
-  if (Date.now() - rec.at > 25 * 60 * 1000) return false;
-  await context.addCookies([{
-    name: 'cf_clearance', value: rec.value, domain: rec.domain,
-    path: '/', httpOnly: true, secure: true, sameSite: 'None',
-  }]).catch(() => {});
-  return true;
-}
-
-/* ---------------- browser ---------------- */
 
 let context, page;
 
@@ -156,6 +42,8 @@ async function getPage() {
         '--no-zygote',
       ],
       ...(PROXY ? { proxy: { server: PROXY } } : {}),
+      // deliberately NO userAgent override - a UA that disagrees with the
+      // build is a stronger signal than the default
     });
     page = context.pages()[0] || await context.newPage();
     page.setDefaultTimeout(20000);
@@ -172,42 +60,41 @@ const wrap = (fn) => async (req, res) => {
 const info = async (p) => ({
   url: p.url(),
   title: await p.title().catch(() => ''),
-  turnstile: await hasTurnstile(p).catch(() => false),
+  turnstile: await cf.hasTurnstile(p).catch(() => false),
 });
-
-/* ---------------- routes ---------------- */
 
 app.get('/health', (req, res) => res.send('ok'));
 
 app.get('/cf', wrap(async (p, req, res) => {
-  res.json({ challenged: await isChallengePage(p), ...(await info(p)) });
+  res.json({ challenged: await cf.isChallengePage(p), ...(await info(p)) });
 }));
 
 app.post('/solve', wrap(async (p, req, res) => {
-  const r = await passChallenge(p, req.body.timeout ?? 45000);
-  if (r.passed) await cacheClearance(p, await p.context().cookies());
+  const r = await cf.passChallenge(p, req.body?.timeout ?? 45000);
+  if (r.passed) await cf.cacheClearance(p, await p.context().cookies());
   res.json({ ...r, ...(await info(p)) });
 }));
 
 app.post('/goto', wrap(async (p, req, res) => {
   const host = new URL(req.body.url).hostname;
-  await restoreClearance(p.context(), host);
+  await cf.restoreClearance(p.context(), host);
 
   await p.goto(req.body.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
   await p.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
 
-  const r = await passChallenge(p, 45000);
+  const r = await cf.passChallenge(p, 45000);        // no-op if not challenged
   if (r.passed && r.challenged)
-    await cacheClearance(p, await p.context().cookies());
+    await cf.cacheClearance(p, await p.context().cookies());
 
   res.json({ ...r, ...(await info(p)) });
 }));
 
 app.get('/token', wrap(async (p, req, res) => {
-  const token = await readToken(p) || await waitToken(p, req.query.wait ? 20000 : 0);
+  const token = await cf.readToken(p) || await cf.waitToken(p, req.query.wait ? 20000 : 0);
   res.json({ token, length: token ? token.length : 0 });
 }));
 
+// hand a token from an external solver into the live page
 app.post('/inject', wrap(async (p, req, res) => {
   const { token } = req.body;
   if (!token) return res.status(400).json({ error: 'token required' });
